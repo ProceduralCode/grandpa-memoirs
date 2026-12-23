@@ -11,7 +11,7 @@
 	<header id="app-header">
 		<button id="back-btn" class="icon-btn" hidden>←</button>
 		<h1 id="app-title">Home</h1>
-		<span id="status-indicator" class="status"></span>
+		<button id="status-indicator" class="status" type="button" title="Tap for details"></button>
 		<button id="sync-btn" class="secondary-btn" type="button">Sync</button>
 	</header>
 
@@ -76,6 +76,24 @@
 			</div>
 			<div id="ideas-content" class="markdown-content"></div>
 			<div id="ideas-empty" class="empty-msg" hidden>No ideas yet — tap Regenerate to produce the first set.</div>
+		</section>
+
+		<section id="check-screen" class="screen" hidden>
+			<div class="check-card">
+				<div class="section-heading">Sync</div>
+				<div id="check-sync-state" class="check-sync-state"></div>
+				<div id="check-sync-help" class="check-help" hidden></div>
+				<div id="plaud-signin-result" class="check-help" hidden></div>
+				<div class="check-actions">
+					<button id="check-sync-btn" class="secondary-btn" type="button">Sync now</button>
+					<button id="plaud-signin-btn" class="secondary-btn" type="button">Sign in to Plaud</button>
+				</div>
+			</div>
+			<div class="check-toolbar">
+				<span id="check-meta" class="check-meta"></span>
+				<button id="check-again-btn" class="secondary-btn" type="button">Check again</button>
+			</div>
+			<ul id="check-list" class="check-list"></ul>
 		</section>
 	</main>
 

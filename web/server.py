@@ -8,79 +8,99 @@ Endpoints:
   GET  /api/conversations/{id}                 full conversation with messages
   POST /api/conversations/{id}/messages        send user message; SSE streams response
   DELETE /api/conversations/{id}               delete
+  POST /api/sync                               start sync (also runs by itself every few hours)
+  GET  /api/check                              run the Check screen's diagnostics
+  POST /api/plaud/signin                       start Plaud sign-in; returns Plaud's sign-in URL
+  GET  /api/plaud/callback                     where Plaud's sign-in page sends the browser back
 
 Claude invocations:
-  - Spawned as subprocess of `claude -p <prompt>` with CWD = stories_root.
+  - Spawned as subprocess of `claude -p` with CWD = stories_root, prompt on stdin.
   - Prompt is built fresh each turn from the conversation's history (claude -p is
     stateless), via conversations.build_prompt.
   - Response is streamed to the client as Server-Sent Events; the full assistant
     message is appended to the conversation only after the stream completes.
+  - A failure streams an `error` event of {help, detail}: help is for Grandpa,
+    detail is claude's own message (see claude_cli).
 """
 import asyncio
 import json
-import os
-import shutil
-import subprocess
 import sys
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
 from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+import requests
+
+from sync import archive, plaud_auth
 from sync.sync import load_config
+from web import check, claude_cli, jobs
 from web import conversations as convo
 from web.prompts import compose_chat_prompt
 
 import yaml
 
 PROJECT_ROOT = Path(__file__).parent.parent
+HOST = '127.0.0.1'
+PORT = 8000
+APP_URL = f'http://{HOST}:{PORT}/'
 CLAUDE_TIMEOUT_SECONDS = 300
+# stream-json puts each event on one line, and an event carrying a tool result
+# (Claude reading a recording's data.json) runs far past asyncio's 64KB default
+STREAM_LINE_LIMIT = 64 * 1024 * 1024
 
-def find_claude_path(override=None):
-	if override and Path(override).exists():
-		return override
-	which = shutil.which('claude')
-	if which:
-		return which
-	local_appdata = os.environ.get('LOCALAPPDATA')
-	if local_appdata:
-		for pkg in (Path(local_appdata) / 'Packages').glob('Claude_*'):
-			versions_dir = pkg / 'LocalCache' / 'Roaming' / 'Claude' / 'claude-code'
-			if not versions_dir.exists():
-				continue
-			for d in sorted((x for x in versions_dir.iterdir() if x.is_dir()), reverse=True):
-				candidate = d / 'claude.exe'
-				if candidate.exists():
-					return str(candidate)
-	return None
-
-_CLAUDE_PATH = None
-
-def claude_path():
-	global _CLAUDE_PATH
-	if _CLAUDE_PATH is None:
-		_CLAUDE_PATH = find_claude_path(load_config().get('claude_path'))
-	return _CLAUDE_PATH
+def log(message):
+	print(f'{datetime.now().strftime("%Y-%m-%d %H:%M:%S")} {message}', flush=True)
 
 def stories_root():
 	root = Path(load_config()['stories_root'])
 	root.mkdir(parents=True, exist_ok=True)
 	return root
 
-app = FastAPI(title='Grandpa Backend')
+# Why sync runs on a schedule as well as from the button: ARCHITECTURE.md, "Sync"
+AUTO_SYNC_FIRST_DELAY_SECONDS = 30
+AUTO_SYNC_INTERVAL_SECONDS = 4 * 60 * 60
+
+async def _auto_sync():
+	await asyncio.sleep(AUTO_SYNC_FIRST_DELAY_SECONDS)
+	while True:
+		try:
+			result = await asyncio.to_thread(jobs.start, 'sync', stories_root())
+			log(f'auto sync: {result}')
+		except Exception as e:
+			log(f'auto sync failed to start: {type(e).__name__}: {e}')
+		await asyncio.sleep(AUTO_SYNC_INTERVAL_SECONDS)
+
+@asynccontextmanager
+async def lifespan(app):
+	task = asyncio.create_task(_auto_sync())
+	yield
+	task.cancel()
+
+app = FastAPI(title='Grandpa Backend', lifespan=lifespan)
 app.add_middleware(
 	CORSMiddleware,
 	allow_origins=['*'],
 	allow_methods=['*'],
 	allow_headers=['*'],
 )
+
+@app.middleware('http')
+async def revalidate_static(request, call_next):
+	"""Updates arrive by git pull; without this Chrome may keep running a cached
+	app.js against the new server. no-cache still uses the cache, after asking."""
+	response = await call_next(request)
+	if not request.url.path.startswith('/api/'):
+		response.headers['Cache-Control'] = 'no-cache'
+	return response
 
 class CreateConvRequest(BaseModel):
 	title: Optional[str] = None
@@ -105,48 +125,66 @@ def shutdown():
 
 @app.get('/api/status')
 def status():
-	path = stories_root() / 'sync-status.json'
-	if not path.exists():
-		return {'has_status': False}
-	try:
-		with open(path, encoding='utf-8') as f:
-			return {'has_status': True, **json.load(f)}
-	except (OSError, json.JSONDecodeError) as e:
-		return {'has_status': False, 'error': str(e)}
-
-SYNC_LOCK_STALE_SECONDS = 30 * 60
-SYNC_SCRIPT = PROJECT_ROOT / 'sync' / 'sync.py'
-IDEAS_SCRIPT = PROJECT_ROOT / 'scripts' / 'generate_leading_questions.py'
+	return jobs.read_status('sync', stories_root())
 
 @app.post('/api/sync')
 def trigger_sync():
 	"""Kick off sync.py as a detached subprocess. Returns immediately.
 	The sync writes progress to sync-status.json which the UI polls."""
-	root = stories_root()
-	lock = root / 'sync.lock'
-	if lock.exists():
+	result = jobs.start('sync', stories_root())
+	log(f'sync: {result}')
+	return {'status': result}
+
+@app.get('/api/check')
+def run_check():
+	return check.run_all(stories_root(), load_config())
+
+# Plaud sign-in: the Check screen's button sends the tab to Plaud's own sign-in
+# page, which sends it back here with a one-time code to exchange for tokens.
+PLAUD_REDIRECT_URI = f'{APP_URL}api/plaud/callback'
+SIGNIN_PENDING_SECONDS = 15 * 60
+_pending_signins = {}  # state -> (started, pending), for sign-ins this server started
+_last_signin = {}  # the most recent sign-in's outcome, for the Check screen
+
+@app.post('/api/plaud/signin')
+def plaud_signin():
+	try:
+		url, pending = plaud_auth.start_sign_in(PLAUD_REDIRECT_URI)
+	except (plaud_auth.PlaudAuthError, requests.RequestException) as e:
+		log(f'plaud sign-in start failed: {e}')
+		raise HTTPException(status_code=502, detail=str(e))
+	now = time.time()
+	for state in [s for s, (started, _) in _pending_signins.items() if now - started > SIGNIN_PENDING_SECONDS]:
+		del _pending_signins[state]
+	_pending_signins[pending['state']] = (now, pending)
+	return {'url': url}
+
+@app.get('/api/plaud/callback')
+def plaud_callback(state: str = '', code: str = '', error: str = '', error_description: str = ''):
+	entry = _pending_signins.pop(state, None)
+	if error:
+		outcome = f'Plaud returned: {error} {error_description}'.strip()
+	elif not entry:
+		outcome = 'This sign-in link is stale or was already used. Tap Sign in to Plaud again.'
+	elif not code:
+		outcome = 'Plaud sent no sign-in code back.'
+	else:
 		try:
-			age = time.time() - lock.stat().st_mtime
-		except OSError:
-			age = 0
-		if age < SYNC_LOCK_STALE_SECONDS:
-			return {'status': 'already_running'}
-	log_path = root / 'sync.log'
-	flags = 0
-	exe = sys.executable
-	if sys.platform == 'win32':
-		flags = subprocess.CREATE_NO_WINDOW
-		if exe.lower().endswith('pythonw.exe'):
-			exe = exe[:-len('pythonw.exe')] + 'python.exe'
-	log_file = open(log_path, 'ab')
-	subprocess.Popen(
-		[exe, str(SYNC_SCRIPT)],
-		cwd=str(PROJECT_ROOT),
-		stdout=log_file,
-		stderr=subprocess.STDOUT,
-		creationflags=flags,
-	)
-	return {'status': 'started'}
+			plaud_auth.finish_sign_in(code, entry[1])
+			outcome = None
+		except (plaud_auth.PlaudAuthError, requests.RequestException) as e:
+			outcome = str(e)
+	_last_signin.clear()
+	_last_signin.update({'ok': outcome is None, 'error': outcome, 'at': jobs.now_iso()})
+	log(f'plaud sign-in: {"ok" if outcome is None else outcome}')
+	if outcome is None:
+		# Sign-in is usually the fix for a failed sync; show it working right away
+		log(f'sync after sign-in: {jobs.start("sync", stories_root())}')
+	return RedirectResponse('/#check', status_code=303)
+
+@app.get('/api/plaud/last-signin')
+def plaud_last_signin():
+	return _last_signin or {'ok': None}
 
 def safe_subpath(subdir_name, recording_or_memoir_id):
 	"""Return the filesystem path for a user-provided id, rejecting anything
@@ -154,18 +192,6 @@ def safe_subpath(subdir_name, recording_or_memoir_id):
 	if not recording_or_memoir_id or '/' in recording_or_memoir_id or '\\' in recording_or_memoir_id or '..' in recording_or_memoir_id:
 		raise HTTPException(status_code=400, detail='invalid id')
 	return stories_root() / subdir_name / recording_or_memoir_id
-
-def _find_transcript_segments(blob):
-	for k, v in (blob.get('fetched_content') or {}).items():
-		if k.startswith('source_transaction:') and isinstance(v, list) and v:
-			return v
-	return []
-
-def _find_summary_markdown(blob):
-	for k, v in (blob.get('fetched_content') or {}).items():
-		if k.startswith('auto_sum:') and isinstance(v, str) and v:
-			return v
-	return ''
 
 @app.get('/api/recordings')
 def list_recordings():
@@ -177,51 +203,40 @@ def list_recordings():
 	for d in sorted(root.iterdir(), reverse=True):
 		if not d.is_dir():
 			continue
-		data_path = d / 'data.json'
-		if not data_path.exists():
+		rec = archive.load(d)
+		if rec is None:
 			continue
-		try:
-			with open(data_path, encoding='utf-8') as f:
-				blob = json.load(f)
-		except (OSError, json.JSONDecodeError):
-			continue
-		detail = blob.get('detail') or {}
 		items.append({
 			'id': d.name,
-			'title': detail.get('file_name') or d.name,
-			'duration_ms': detail.get('duration') or 0,
-			'start_time_ms': detail.get('start_time') or 0,
-			'has_transcript': bool(_find_transcript_segments(blob)),
-			'has_audio': (d / 'audio.mp3').exists(),
+			'title': rec.title,
+			'duration_ms': rec.duration_ms,
+			'start_time_ms': rec.start_ms,
+			'has_transcript': bool(rec.transcript_segments),
+			'has_audio': rec.audio is not None,
 		})
 	return items
 
 @app.get('/api/recordings/{recording_id}')
 def get_recording(recording_id: str):
-	rec_dir = safe_subpath('recordings', recording_id)
-	data_path = rec_dir / 'data.json'
-	if not data_path.exists():
+	rec = archive.load(safe_subpath('recordings', recording_id))
+	if rec is None:
 		raise HTTPException(status_code=404, detail='recording not found')
-	with open(data_path, encoding='utf-8') as f:
-		blob = json.load(f)
-	detail = blob.get('detail') or {}
 	return {
 		'id': recording_id,
-		'title': detail.get('file_name') or recording_id,
-		'duration_ms': detail.get('duration') or 0,
-		'start_time_ms': detail.get('start_time') or 0,
-		'transcript_segments': _find_transcript_segments(blob),
-		'summary_markdown': _find_summary_markdown(blob),
-		'has_audio': (rec_dir / 'audio.mp3').exists(),
+		'title': rec.title,
+		'duration_ms': rec.duration_ms,
+		'start_time_ms': rec.start_ms,
+		'transcript_segments': rec.transcript_segments,
+		'summary_markdown': rec.summary_markdown,
+		'has_audio': rec.audio is not None,
 	}
 
 @app.get('/api/recordings/{recording_id}/audio')
 def get_recording_audio(recording_id: str):
-	rec_dir = safe_subpath('recordings', recording_id)
-	audio_path = rec_dir / 'audio.mp3'
-	if not audio_path.exists():
+	audio_path = archive.audio_path(safe_subpath('recordings', recording_id))
+	if audio_path is None:
 		raise HTTPException(status_code=404, detail='audio not found')
-	return FileResponse(str(audio_path), media_type='audio/mpeg')
+	return FileResponse(str(audio_path), media_type=archive.audio_media_type(audio_path))
 
 def _split_frontmatter(text):
 	"""Split '---\\nkey: val\\n...\\n---\\nbody' into (meta_dict, body_str).
@@ -251,10 +266,12 @@ def _memoir_summary_from_meta_or_body(meta, body):
 
 @app.get('/api/ideas')
 def get_ideas():
-	"""Read the latest leading-questions/current.md for the Ideas screen."""
+	"""Read the latest leading-questions/current.md for the Ideas screen, plus
+	the state of the last generation run."""
 	path = stories_root() / 'leading-questions' / 'current.md'
+	job = jobs.read_status('ideas', stories_root())
 	if not path.exists():
-		return {'exists': False, 'content': '', 'updated_at': None}
+		return {'exists': False, 'content': '', 'updated_at': None, 'job': job}
 	try:
 		content = path.read_text(encoding='utf-8')
 	except OSError as e:
@@ -263,6 +280,7 @@ def get_ideas():
 		'exists': True,
 		'content': content,
 		'updated_at': datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat(timespec='seconds'),
+		'job': job,
 	}
 
 def _split_ideas_sections(text):
@@ -310,24 +328,10 @@ def delete_idea_section(index: int):
 @app.post('/api/ideas/regenerate')
 def regenerate_ideas():
 	"""Spawn the leading-questions generator as a detached subprocess. Returns
-	immediately; UI polls /api/ideas to pick up the new content when it lands."""
-	root = stories_root()
-	log_path = root / 'ideas.log'
-	flags = 0
-	exe = sys.executable
-	if sys.platform == 'win32':
-		flags = subprocess.CREATE_NO_WINDOW
-		if exe.lower().endswith('pythonw.exe'):
-			exe = exe[:-len('pythonw.exe')] + 'python.exe'
-	log_file = open(log_path, 'ab')
-	subprocess.Popen(
-		[exe, str(IDEAS_SCRIPT)],
-		cwd=str(PROJECT_ROOT),
-		stdout=log_file,
-		stderr=subprocess.STDOUT,
-		creationflags=flags,
-	)
-	return {'status': 'started'}
+	immediately; UI polls /api/ideas until its job finishes."""
+	result = jobs.start('ideas', stories_root())
+	log(f'ideas: {result}')
+	return {'status': result}
 
 @app.get('/api/memoirs')
 def list_memoirs():
@@ -401,9 +405,6 @@ def sse(event_type, content):
 async def send_message(conv_id: str, req: MessageRequest):
 	if not req.content.strip():
 		raise HTTPException(status_code=400, detail='empty message')
-	claude = claude_path()
-	if not claude:
-		raise HTTPException(status_code=500, detail="claude CLI not found; set claude_path in config.json")
 	conv = convo.load(stories_root(), conv_id)
 	if not conv:
 		raise HTTPException(status_code=404, detail='conversation not found')
@@ -429,61 +430,43 @@ async def send_message(conv_id: str, req: MessageRequest):
 		# the client; other deltas (thinking, tool use) are ignored for now.
 		proc = None
 		try:
-			# Pipe the prompt via stdin instead of argv. The composed prompt
-			# (system + bio + recording-summaries + skills + history + new msg)
-			# routinely exceeds 30KB, which trips Windows' ~32KB command-line
-			# argument limit ([WinError 206]).
+			claude = claude_cli.require_claude(load_config().get('claude_path'))
 			proc = await asyncio.create_subprocess_exec(
-				claude, '-p',
-				'--output-format', 'stream-json',
+				*claude_cli.stream_command(claude),
 				'--include-partial-messages',
-				'--verbose',
 				'--permission-mode', 'acceptEdits',
 				cwd=str(stories_root()),
 				stdin=asyncio.subprocess.PIPE,
 				stdout=asyncio.subprocess.PIPE,
 				stderr=asyncio.subprocess.PIPE,
+				limit=STREAM_LINE_LIMIT,
 			)
 			proc.stdin.write(prompt.encode('utf-8'))
 			proc.stdin.close()
+			# Drain stderr alongside stdout, or a full stderr pipe stalls claude
+			stderr_task = asyncio.create_task(proc.stderr.read())
+			reader = claude_cli.StreamReader()
 			full = []
-			text_blocks_seen = 0
+			deadline = time.monotonic() + CLAUDE_TIMEOUT_SECONDS
 			while True:
-				raw_line = await proc.stdout.readline()
+				remaining = deadline - time.monotonic()
+				try:
+					raw_line = await asyncio.wait_for(proc.stdout.readline(), max(remaining, 0))
+				except asyncio.TimeoutError:
+					raise claude_cli.ClaudeError(
+						f'no reply within {CLAUDE_TIMEOUT_SECONDS} seconds',
+						help="Claude took too long to answer. Try again in a few minutes.",
+					)
 				if not raw_line:
 					break
-				try:
-					event = json.loads(raw_line.decode('utf-8', errors='replace'))
-				except json.JSONDecodeError:
-					continue
-				if event.get('type') != 'stream_event':
-					continue
-				inner = event.get('event') or {}
-				inner_type = inner.get('type')
-				if inner_type == 'content_block_start':
-					# Each Claude turn can have multiple text blocks separated by
-					# tool_use blocks. Without a separator the second text block runs
-					# straight onto the first ("Sure, let me…Done — saved.").
-					block = inner.get('content_block') or {}
-					if block.get('type') == 'text':
-						text_blocks_seen += 1
-						if text_blocks_seen > 1:
-							full.append('\n\n')
-							yield sse('text', '\n\n')
-					continue
-				if inner_type != 'content_block_delta':
-					continue
-				delta = inner.get('delta') or {}
-				if delta.get('type') == 'text_delta':
-					text = delta.get('text') or ''
-					if text:
-						full.append(text)
-						yield sse('text', text)
+				for text in reader.feed(raw_line):
+					full.append(text)
+					yield sse('text', text)
 			await proc.wait()
-			if proc.returncode != 0:
-				err = (await proc.stderr.read()).decode(errors='replace')[:500]
-				yield sse('error', f'claude exit {proc.returncode}: {err}')
-				return
+			stderr = (await stderr_task).decode('utf-8', errors='replace')
+			failure = reader.failure(proc.returncode, stderr)
+			if failure:
+				raise failure
 			conv['messages'].append({
 				'role': 'assistant',
 				'content': ''.join(full),
@@ -492,8 +475,12 @@ async def send_message(conv_id: str, req: MessageRequest):
 			conv['updated_at'] = convo.now_iso()
 			convo.save(stories_root(), conv)
 			yield sse('done', '')
+		except claude_cli.ClaudeError as e:
+			log(f'chat {conv_id}: claude failed: {e.detail}')
+			yield sse('error', {'help': e.help, 'detail': e.detail})
 		except Exception as e:
-			yield sse('error', f'{type(e).__name__}: {e}')
+			log(f'chat {conv_id}: {type(e).__name__}: {e}')
+			yield sse('error', {'help': claude_cli.GENERIC_HELP, 'detail': f'{type(e).__name__}: {e}'})
 		finally:
 			if proc and proc.returncode is None:
 				try:
@@ -507,13 +494,48 @@ async def send_message(conv_id: str, req: MessageRequest):
 # html=True makes `/` serve index.html.
 app.mount('/', StaticFiles(directory=str(Path(__file__).parent / 'static'), html=True), name='static')
 
+class _Tee:
+	"""Copies console output into server.log, so a failure can be read after
+	the console window is gone."""
+	def __init__(self, *streams):
+		self.streams = [s for s in streams if s]
+
+	def write(self, text):
+		for s in self.streams:
+			try:
+				s.write(text)
+				s.flush()
+			except (OSError, ValueError):
+				pass
+		return len(text)
+
+	def flush(self):
+		for s in self.streams:
+			try:
+				s.flush()
+			except (OSError, ValueError):
+				pass
+
+	def isatty(self):
+		return False
+
+def _log_to_file():
+	path = stories_root() / 'server.log'
+	jobs.rotate_log(path)
+	log_file = open(path, 'a', encoding='utf-8', errors='replace')
+	sys.stdout = _Tee(sys.__stdout__, log_file)
+	sys.stderr = _Tee(sys.__stderr__, log_file)
+
 if __name__ == '__main__':
 	import uvicorn
+	_log_to_file()
+	log(f'server starting, code {check.code_version()}')
 	# We intentionally don't use uvicorn's --reload: it's flaky on Windows and
 	# has spawned orphaned workers that kept stale code serving on the port.
 	# Restart the process after code changes — or POST /api/shutdown for a
 	# graceful exit.
-	config = uvicorn.Config(app, host='127.0.0.1', port=8000, log_level='info')
+	# No access log: the UI polls /api/status every few seconds, which would bury everything else
+	config = uvicorn.Config(app, host=HOST, port=PORT, log_level='info', access_log=False)
 	server = uvicorn.Server(config)
 	app.state.uvicorn_server = server
 	server.run()

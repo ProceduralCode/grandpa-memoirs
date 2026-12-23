@@ -9,6 +9,7 @@ const screens = {
 	memoirs: document.getElementById('memoirs-screen'),
 	memoirDetail: document.getElementById('memoir-detail-screen'),
 	ideas: document.getElementById('ideas-screen'),
+	check: document.getElementById('check-screen'),
 };
 
 const els = {
@@ -40,6 +41,14 @@ const els = {
 	ideasMeta: document.getElementById('ideas-meta'),
 	ideasEmpty: document.getElementById('ideas-empty'),
 	ideasRegenBtn: document.getElementById('ideas-regen-btn'),
+	checkSyncState: document.getElementById('check-sync-state'),
+	checkSyncHelp: document.getElementById('check-sync-help'),
+	checkSyncBtn: document.getElementById('check-sync-btn'),
+	plaudSigninBtn: document.getElementById('plaud-signin-btn'),
+	plaudSigninResult: document.getElementById('plaud-signin-result'),
+	checkMeta: document.getElementById('check-meta'),
+	checkAgainBtn: document.getElementById('check-again-btn'),
+	checkList: document.getElementById('check-list'),
 };
 const md = window.markdownit({linkify: true, breaks: true});
 
@@ -58,6 +67,7 @@ const SCREEN_TITLES = {
 	memoirs: 'My Memoirs',
 	memoirDetail: 'Memoir',
 	ideas: 'Ideas',
+	check: 'Check',
 };
 
 // Back navigation map: each screen says where "back" takes you
@@ -70,6 +80,7 @@ const BACK_TARGETS = {
 	memoirs: 'home',
 	memoirDetail: 'memoirs',
 	ideas: 'home',
+	check: 'home',
 };
 
 let statusTimer = null;
@@ -88,6 +99,7 @@ function showScreen(name) {
 	if (name === 'recordings') { loadRecordingsList(); }
 	if (name === 'memoirs') { loadMemoirsList(); }
 	if (name === 'ideas') { loadIdeas(); }
+	if (name === 'check') { runChecks(); }
 }
 
 function makeItem(title, metaText, badges, onClick, onDelete) {
@@ -323,17 +335,33 @@ function splitIdeaSections(markdown) {
 	return sections;
 }
 
+function showIdeasJob(job, updatedAt) {
+	els.ideasMeta.classList.remove('error');
+	els.ideasRegenBtn.disabled = Boolean(job && job.running);
+	if (job && job.running) {
+		els.ideasMeta.textContent = 'generating…';
+		watchIdeasJob();
+		return;
+	}
+	if (job && job.error) {
+		// The raw detail is on the Check screen's "Last ideas" row
+		els.ideasMeta.textContent = `Couldn't generate new ideas. ${job.help || ''} (Tap the status at the top for details.)`;
+		els.ideasMeta.classList.add('error');
+		return;
+	}
+	els.ideasMeta.textContent = updatedAt ? `updated ${formatRelativeTime(updatedAt)}` : '';
+}
+
 async function loadIdeas() {
 	try {
 		const data = await api('/ideas');
+		showIdeasJob(data.job, data.updated_at);
 		if (!data.exists || !(data.content || '').trim()) {
 			els.ideasContent.innerHTML = '';
-			els.ideasMeta.textContent = '';
 			els.ideasEmpty.hidden = false;
 			return;
 		}
 		els.ideasEmpty.hidden = true;
-		els.ideasMeta.textContent = `updated ${formatRelativeTime(data.updated_at)}`;
 		els.ideasContent.innerHTML = '';
 		const sections = splitIdeaSections(data.content);
 		sections.forEach((sectionText, index) => {
@@ -369,43 +397,47 @@ async function loadIdeas() {
 
 async function regenerateIdeas() {
 	els.ideasRegenBtn.disabled = true;
+	els.ideasMeta.classList.remove('error');
 	els.ideasMeta.textContent = 'generating…';
 	try {
 		await api('/ideas/regenerate', {method: 'POST'});
 	} catch (err) {
 		console.error('generate ideas failed:', err);
-		els.ideasMeta.textContent = `error: ${err.message}`;
+		els.ideasMeta.textContent = `Couldn't start generating ideas. Try again; if it keeps happening, ask Emerson. (${err.message})`;
+		els.ideasMeta.classList.add('error');
 		els.ideasRegenBtn.disabled = false;
 		return;
 	}
-	// The generator takes tens of seconds — poll every 3s until the file changes.
+	watchIdeasJob();
+}
+
+// The generator takes tens of seconds — poll every 3s until its job stops
+// running. The server notices a job that died, so this always ends; the cap
+// only guards against a server that stops answering.
+function watchIdeasJob() {
+	if (ideasRegenTimer) { return; }
 	let attempts = 0;
 	const maxAttempts = 120;  // 6 min cap
-	const startTime = Date.now();
-	const poll = async () => {
+	const stop = () => {
+		clearInterval(ideasRegenTimer);
+		ideasRegenTimer = null;
+	};
+	ideasRegenTimer = setInterval(async () => {
 		attempts++;
 		try {
 			const data = await api('/ideas');
-			if (data.exists && data.updated_at) {
-				const updated = new Date(data.updated_at).getTime();
-				if (updated >= startTime - 1000) {
-					clearInterval(ideasRegenTimer);
-					ideasRegenTimer = null;
-					await loadIdeas();
-					els.ideasRegenBtn.disabled = false;
-					return;
-				}
+			if (!data.job || !data.job.running) {
+				stop();
+				if (state.currentScreen === 'ideas') { await loadIdeas(); }
+				return;
 			}
 		} catch (e) {}
 		if (attempts >= maxAttempts) {
-			clearInterval(ideasRegenTimer);
-			ideasRegenTimer = null;
-			els.ideasMeta.textContent = 'generation timed out — check ideas.log';
+			stop();
+			els.ideasMeta.textContent = 'still not finished after 6 minutes. Tap the status at the top for details.';
 			els.ideasRegenBtn.disabled = false;
 		}
-	};
-	if (ideasRegenTimer) { clearInterval(ideasRegenTimer); }
-	ideasRegenTimer = setInterval(poll, 3000);
+	}, 3000);
 }
 
 async function openMemoir(id) {
@@ -457,6 +489,24 @@ function renderMessage(role, content, renderMarkdown = false) {
 	return div;
 }
 
+// failure: {help, detail} — help in plain words for Grandpa, detail for Emerson
+function renderFailure(failure) {
+	const div = document.createElement('div');
+	div.className = 'msg failure';
+	const help = document.createElement('div');
+	help.className = 'failure-help';
+	help.textContent = `⚠ ${failure.help || 'Something went wrong.'}`;
+	div.appendChild(help);
+	if (failure.detail) {
+		const detail = document.createElement('div');
+		detail.className = 'failure-detail';
+		detail.textContent = failure.detail;
+		div.appendChild(detail);
+	}
+	els.messages.appendChild(div);
+	scrollToBottom();
+}
+
 function scrollToBottom() {
 	els.messages.scrollTop = els.messages.scrollHeight;
 }
@@ -491,6 +541,7 @@ async function sendMessage(content) {
 	renderMessage('user', content);
 	const assistantEl = renderMessage('assistant', '');
 	assistantEl.classList.add('streaming');
+	let failure = null;
 
 	try {
 		const res = await fetch(`${API}/conversations/${state.currentConvId}/messages`, {
@@ -507,17 +558,29 @@ async function sendMessage(content) {
 				assistantEl.textContent += evt.content;
 				scrollToBottom();
 			} else if (evt.type === 'error') {
-				assistantEl.textContent += `\n\n[error: ${evt.content}]`;
+				failure = evt.content;
 			}
 		});
-		// Re-render the accumulated text as markdown once streaming is complete.
-		const raw = assistantEl.textContent;
-		assistantEl.classList.add('rendered');
-		assistantEl.innerHTML = md.render(raw);
 	} catch (err) {
-		assistantEl.textContent += `\n\n[request failed: ${err.message}]`;
+		// fetch throws TypeError when the server can't be reached at all
+		const unreachable = err instanceof TypeError;
+		failure = {
+			help: unreachable
+				? "The app's background program isn't answering. Close this window and open the app again."
+				: 'Something went wrong sending that message. Try again; if it keeps happening, ask Emerson.',
+			detail: err.message,
+		};
 	} finally {
 		assistantEl.classList.remove('streaming');
+		// Re-render the accumulated text as markdown once streaming is complete.
+		const raw = assistantEl.textContent;
+		if (raw.trim()) {
+			assistantEl.classList.add('rendered');
+			assistantEl.innerHTML = md.render(raw);
+		} else {
+			assistantEl.remove();
+		}
+		if (failure) { renderFailure(failure); }
 		state.streaming = false;
 		els.sendBtn.disabled = false;
 		els.msgInput.disabled = false;
@@ -550,35 +613,64 @@ async function consumeSSE(response, onEvent) {
 
 let lastPollInterval = null;
 
+// The sync status, as one line for the header and one for the Check screen
+function describeSync(s) {
+	if (s.running) {
+		return {text: `syncing — ${s.phase || 'starting'}…`, kind: '', detail: `Syncing now: ${s.phase || 'starting'}…`};
+	}
+	if (!s.has_status) {
+		return {text: 'never synced', kind: '', detail: 'Never synced.'};
+	}
+	if (s.error) {
+		return {text: '⚠ sync problem — tap here', kind: 'error', detail: `The last sync failed (${formatRelativeTime(s.completed_at)}).`, help: s.help};
+	}
+	const counts = s.new ? ` ${s.new} new recording${s.new === 1 ? '' : 's'}.` : ' Nothing new.';
+	const detail = `Last synced ${formatRelativeTime(s.completed_at)}.${counts}`;
+	if (s.warnings && s.warnings.length) {
+		return {text: `synced ${formatRelativeTime(s.completed_at)} ⚠`, kind: 'warn', detail, help: s.warnings.join(' ')};
+	}
+	return {text: `synced ${formatRelativeTime(s.completed_at)}`, kind: 'ok', detail};
+}
+
+function showSyncStatus(s) {
+	const d = describeSync(s);
+	els.statusIndicator.textContent = d.text;
+	els.statusIndicator.className = `status ${d.kind}`;
+	els.syncBtn.disabled = s.running;
+	els.checkSyncBtn.disabled = s.running;
+	els.plaudSigninBtn.disabled = s.running;
+	els.checkSyncState.textContent = d.detail;
+	els.checkSyncHelp.textContent = d.help || '';
+	els.checkSyncHelp.hidden = !d.help;
+	syncWantsSignin = s.action === 'plaud_signin' && !s.running;
+	highlightSignin();
+}
+
+// Point at Sign in to Plaud when the last sync or any check says it's the fix
+let syncWantsSignin = false;
+let checksWantSignin = false;
+function highlightSignin() {
+	els.plaudSigninBtn.classList.toggle('primary', syncWantsSignin || checksWantSignin);
+}
+
 async function refreshStatus() {
+	let s;
 	try {
-		const s = await api('/status');
-		const running = s.has_status && s.started_at && !s.completed_at;
-		if (running) {
-			els.statusIndicator.textContent = 'syncing…';
-			els.statusIndicator.className = 'status';
-			els.syncBtn.disabled = true;
-			if (lastPollInterval !== 2000) { schedulePoll(2000); lastPollInterval = 2000; }
-			return;
-		}
-		els.syncBtn.disabled = false;
-		if (lastPollInterval !== 30000) { schedulePoll(30000); lastPollInterval = 30000; }
-		if (!s.has_status) {
-			els.statusIndicator.textContent = 'never synced';
-			els.statusIndicator.className = 'status';
-			return;
-		}
-		if (s.error) {
-			els.statusIndicator.textContent = 'sync error';
-			els.statusIndicator.className = 'status error';
-			return;
-		}
-		els.statusIndicator.textContent = `synced ${formatRelativeTime(s.completed_at)}`;
-		els.statusIndicator.className = 'status ok';
+		s = await api('/status');
 	} catch (err) {
 		els.statusIndicator.textContent = 'offline';
 		els.statusIndicator.className = 'status error';
+		return;
 	}
+	const wasRunning = lastPollInterval === 2000;
+	showSyncStatus(s);
+	if (s.running) {
+		if (lastPollInterval !== 2000) { schedulePoll(2000); lastPollInterval = 2000; }
+		return;
+	}
+	if (lastPollInterval !== 30000) { schedulePoll(30000); lastPollInterval = 30000; }
+	// A sync just finished: the Check screen's rows describe the state before it
+	if (wasRunning && state.currentScreen === 'check') { runChecks(); }
 }
 
 function schedulePoll(intervalMs) {
@@ -588,15 +680,105 @@ function schedulePoll(intervalMs) {
 
 async function triggerSync() {
 	els.syncBtn.disabled = true;
+	els.checkSyncBtn.disabled = true;
 	els.statusIndicator.textContent = 'starting sync…';
+	els.statusIndicator.className = 'status';
 	try {
-		await api('/sync', {method: 'POST'});
-		schedulePoll(2000);
-		lastPollInterval = 2000;
-		setTimeout(refreshStatus, 800);  // give the subprocess time to write status
+		const res = await api('/sync', {method: 'POST'});
+		if (res.status === 'already_running') {
+			els.statusIndicator.textContent = 'already syncing…';
+		}
 	} catch (err) {
 		console.error('sync trigger failed:', err);
-		els.syncBtn.disabled = false;
+	}
+	// The server records the sync as running before it returns, so this shows it
+	await refreshStatus();
+}
+
+// This tab goes to Plaud's own sign-in page; Plaud sends it back to the
+// server, which returns it here on the Check screen
+async function signInToPlaud() {
+	els.plaudSigninBtn.disabled = true;
+	els.plaudSigninResult.hidden = false;
+	els.plaudSigninResult.textContent = 'Opening Plaud\'s sign-in page…';
+	try {
+		const res = await api('/plaud/signin', {method: 'POST'});
+		location.href = res.url;
+	} catch (err) {
+		els.plaudSigninResult.textContent = `Couldn't open Plaud's sign-in page. ${err.message}`;
+		els.plaudSigninBtn.disabled = false;
+	}
+}
+
+async function showLastSignin() {
+	try {
+		const s = await api('/plaud/last-signin');
+		if (s.ok === null) { return; }
+		els.plaudSigninResult.hidden = false;
+		els.plaudSigninResult.textContent = s.ok
+			? `✓ Signed in to Plaud (${formatRelativeTime(s.at)}).`
+			: `Signing in to Plaud didn't work: ${s.error}`;
+	} catch (err) {}
+}
+
+const CHECK_ICONS = {ok: '✓', warn: '⚠', fail: '✗'};
+let checksInFlight = false;
+
+async function runChecks() {
+	refreshStatus();
+	showLastSignin();
+	if (checksInFlight) { return; }
+	checksInFlight = true;
+	els.checkAgainBtn.disabled = true;
+	els.checkMeta.textContent = 'Checking… this takes about half a minute.';
+	try {
+		const result = await api('/check');
+		renderChecks(result.rows);
+		els.checkMeta.textContent = `Checked ${formatRelativeTime(result.checked_at)}.`;
+	} catch (err) {
+		els.checkMeta.textContent = `Couldn't run the checks: ${err.message}`;
+	} finally {
+		checksInFlight = false;
+		els.checkAgainBtn.disabled = false;
+	}
+}
+
+function renderChecks(rows) {
+	els.checkList.innerHTML = '';
+	checksWantSignin = rows.some((row) => row.action === 'plaud_signin');
+	highlightSignin();
+	for (const row of rows) {
+		const li = document.createElement('li');
+		li.className = `check-row ${row.state}`;
+		const icon = document.createElement('div');
+		icon.className = 'check-icon';
+		icon.textContent = CHECK_ICONS[row.state] || '?';
+		const body = document.createElement('div');
+		body.className = 'check-body';
+		const title = document.createElement('div');
+		title.className = 'check-title';
+		title.textContent = row.title;
+		const summary = document.createElement('div');
+		summary.className = 'check-summary';
+		summary.textContent = row.summary;
+		body.append(title, summary);
+		if (row.help) {
+			const help = document.createElement('div');
+			help.className = 'check-help';
+			help.textContent = row.help;
+			body.appendChild(help);
+		}
+		if (row.detail) {
+			const details = document.createElement('details');
+			const label = document.createElement('summary');
+			label.textContent = 'Details';
+			const pre = document.createElement('pre');
+			pre.textContent = row.detail;
+			details.append(label, pre);
+			body.appendChild(details);
+		}
+		li.append(icon, body);
+		els.checkList.appendChild(li);
 	}
 }
 
@@ -610,6 +792,10 @@ els.backBtn.addEventListener('click', () => {
 	if (back) { showScreen(back); }
 });
 els.syncBtn.addEventListener('click', triggerSync);
+els.statusIndicator.addEventListener('click', () => showScreen('check'));
+els.checkSyncBtn.addEventListener('click', triggerSync);
+els.plaudSigninBtn.addEventListener('click', signInToPlaud);
+els.checkAgainBtn.addEventListener('click', runChecks);
 els.newConvBtn.addEventListener('click', startNewConversation);
 els.ideasRegenBtn.addEventListener('click', regenerateIdeas);
 els.sendForm.addEventListener('submit', (e) => {
@@ -679,6 +865,12 @@ if (SpeechRecognition) {
 	};
 }
 
-showScreen('home');
+// Plaud sign-in comes back to the app at #check, to show how it went
+if (location.hash === '#check') {
+	history.replaceState(null, '', location.pathname);
+	showScreen('check');
+} else {
+	showScreen('home');
+}
 refreshStatus();
 schedulePoll(30000);

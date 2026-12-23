@@ -11,6 +11,8 @@
 	--accent-hover: #5989c7;
 	--accent-press: #3a6ea5;
 	--danger: #c0534a;
+	--warn: #d2b464;
+	--ok: #78c97a;
 	--radius: 14px;
 	--radius-sm: 10px;
 	--shadow: 0 2px 10px rgba(0,0,0,0.35);
@@ -89,9 +91,29 @@ body { display: flex; flex-direction: column; }
 .secondary-btn:active { background: var(--border); transform: scale(0.98); }
 .secondary-btn:disabled { opacity: 0.55; cursor: default; }
 
-.status { font-size: 13px; color: var(--text-muted); }
-.status.error { color: var(--danger); }
-.status.ok { color: #78c97a; }
+/* Sync status — a button that opens the Check screen */
+.status {
+	font-size: 18px;
+	font-family: inherit;
+	color: var(--text-muted);
+	background: transparent;
+	border: 1px solid transparent;
+	border-radius: var(--radius-sm);
+	padding: 12px 18px;
+	min-height: 64px;
+	cursor: pointer;
+	touch-action: manipulation;
+	transition: background 0.12s;
+}
+.status:hover { background: var(--surface-2); }
+.status.error {
+	color: #fff;
+	background: var(--danger);
+	font-weight: 600;
+}
+.status.error:hover { background: #cf645b; }
+.status.warn { color: var(--warn); }
+.status.ok { color: var(--ok); }
 
 /* Main */
 main { flex: 1; overflow-y: auto; padding: 28px; }
@@ -348,6 +370,7 @@ main { flex: 1; overflow-y: auto; padding: 28px; }
 	gap: 14px;
 }
 .ideas-meta { color: var(--text-muted); font-size: 14px; }
+.ideas-meta.error { color: var(--danger); font-size: 18px; }
 #ideas-content { display: flex; flex-direction: column; gap: 16px; }
 .idea-section {
 	background: var(--surface);
@@ -368,6 +391,72 @@ main { flex: 1; overflow-y: auto; padding: 28px; }
 	border: none;
 	border-left: 1px solid var(--border);
 	border-radius: 0;
+}
+
+/* Check screen */
+.check-card {
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	padding: 20px 24px;
+	display: flex;
+	flex-direction: column;
+	gap: 12px;
+}
+.check-sync-state { font-size: 22px; }
+.check-help { font-size: 18px; color: var(--warn); line-height: 1.45; }
+.check-actions { display: flex; gap: 14px; flex-wrap: wrap; }
+.secondary-btn.primary {
+	background: var(--accent);
+	color: #fff;
+	border-color: transparent;
+}
+.secondary-btn.primary:hover { background: var(--accent-hover); }
+.check-toolbar {
+	display: flex;
+	justify-content: flex-end;
+	align-items: center;
+	gap: 14px;
+}
+.check-meta { color: var(--text-muted); font-size: 16px; }
+.check-list {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+}
+.check-row {
+	display: flex;
+	gap: 18px;
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-left: 4px solid var(--border);
+	border-radius: var(--radius);
+	padding: 18px 22px;
+}
+.check-row.ok { border-left-color: var(--ok); }
+.check-row.warn { border-left-color: var(--warn); }
+.check-row.fail { border-left-color: var(--danger); }
+.check-icon { font-size: 30px; line-height: 1; width: 32px; text-align: center; }
+.check-row.ok .check-icon { color: var(--ok); }
+.check-row.warn .check-icon { color: var(--warn); }
+.check-row.fail .check-icon { color: var(--danger); }
+.check-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.check-title { font-size: 14px; font-weight: 600; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.06em; }
+.check-summary { font-size: 20px; }
+.check-body details { margin-top: 4px; }
+.check-body summary { cursor: pointer; color: var(--text-muted); font-size: 15px; }
+.check-body pre {
+	background: var(--surface-2);
+	padding: 12px 14px;
+	border-radius: var(--radius-sm);
+	font-size: 13px;
+	white-space: pre-wrap;
+	word-break: break-word;
+	max-height: 360px;
+	overflow-y: auto;
 }
 
 .placeholder {
@@ -418,6 +507,14 @@ main { flex: 1; overflow-y: auto; padding: 28px; }
 	animation: blink 1s step-end infinite;
 }
 @keyframes blink { 50% { opacity: 0; } }
+.msg.failure {
+	background: #3a2422;
+	border: 1px solid var(--danger);
+	align-self: flex-start;
+	white-space: normal;
+}
+.failure-help { font-size: 19px; }
+.failure-detail { margin-top: 8px; font-size: 13px; color: var(--text-muted); font-family: "SFMono-Regular", Consolas, monospace; white-space: pre-wrap; }
 
 .composer {
 	display: flex;

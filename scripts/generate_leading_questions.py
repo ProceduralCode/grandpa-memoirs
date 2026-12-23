@@ -4,10 +4,8 @@ Runs a `claude -p` subprocess with the leading-questions prompt (composed from
 _system.md + bio + recording-summaries + leading-questions.md). Writes the
 model's output to `<stories_root>/leading-questions/current.md`. Called either
 manually, from the UI's Regenerate button, or automatically at end of sync.
+Progress and failures go to ideas-status.json, which the Ideas screen shows.
 """
-import os
-import shutil
-import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +13,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from sync.sync import load_config
+from web import claude_cli
+from web.jobs import Reporter
 from web.prompts import compose_leading_questions_prompt
 
 CLAUDE_TIMEOUT_SECONDS = 300
@@ -56,30 +56,21 @@ def _extract_prior_questions(path):
 			result.append(q)
 	return result
 
-def find_claude_path(override=None):
-	"""Mirror of web/server.py's resolver — kept local so this script has no
-	FastAPI dependency."""
-	if override and Path(override).exists():
-		return override
-	which = shutil.which('claude')
-	if which:
-		return which
-	local_appdata = os.environ.get('LOCALAPPDATA')
-	if local_appdata:
-		for pkg in (Path(local_appdata) / 'Packages').glob('Claude_*'):
-			versions_dir = pkg / 'LocalCache' / 'Roaming' / 'Claude' / 'claude-code'
-			if not versions_dir.exists():
-				continue
-			for d in sorted((x for x in versions_dir.iterdir() if x.is_dir()), reverse=True):
-				candidate = d / 'claude.exe'
-				if candidate.exists():
-					return str(candidate)
-	return None
-
 def generate(stories_root):
-	claude = find_claude_path(load_config().get('claude_path'))
-	if not claude:
-		raise RuntimeError("Could not locate the claude CLI. Set claude_path in config.json.")
+	"""Raises claude_cli.ClaudeError (or anything else) after recording it in
+	ideas-status.json."""
+	report = Reporter('ideas', stories_root)
+	try:
+		_generate(stories_root)
+	except claude_cli.ClaudeError as e:
+		report.fail(e.detail, e.help)
+		raise
+	except Exception as e:
+		report.fail(f'{type(e).__name__}: {e}', "Generating ideas ran into an unexpected problem. Ask Emerson.")
+		raise
+	report.finish()
+
+def _generate(stories_root):
 	prompt = compose_leading_questions_prompt(stories_root)
 
 	# Feed prior questions back in as a "don't repeat" list so each regeneration
@@ -100,22 +91,9 @@ def generate(stories_root):
 		print(f"  (feeding back {len(prior)} prior questions to avoid)")
 
 	print(f"Running claude to generate leading questions (~{len(prompt)} chars of context)...")
-	# Pipe prompt via stdin to avoid Windows' ~32KB command-line argument limit.
-	result = subprocess.run(
-		[claude, '-p'],
-		cwd=str(stories_root),
-		input=prompt,
-		capture_output=True,
-		text=True,
-		timeout=CLAUDE_TIMEOUT_SECONDS,
-		encoding='utf-8',
-		errors='replace',
-	)
-	if result.returncode != 0:
-		raise RuntimeError(f"claude failed (exit {result.returncode}): {result.stderr[:500]}")
-	output = (result.stdout or '').strip()
+	output = claude_cli.run(prompt, stories_root, CLAUDE_TIMEOUT_SECONDS, override=load_config().get('claude_path')).strip()
 	if not output:
-		raise RuntimeError("claude returned no output")
+		raise claude_cli.ClaudeError('claude returned no output')
 	output = _trim_to_list(output)
 
 	out_dir = stories_root / 'leading-questions'
@@ -147,7 +125,11 @@ def generate(stories_root):
 def main():
 	config = load_config()
 	stories_root = Path(config['stories_root'])
-	generate(stories_root)
+	try:
+		generate(stories_root)
+	except claude_cli.ClaudeError as e:
+		print(f"FAILED: {e}")
+		sys.exit(1)
 
 if __name__ == '__main__':
 	main()

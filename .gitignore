@@ -1,5 +1,10 @@
 # Secrets — never commit
 .plaud-token
+.plaud-tokens.json
+.plaud-tokens.json.tmp
+.plaud-tokens.lock
+.plaud-client.json
+.plaud-client.json.tmp
 .env
 
 # Local per-machine config (commit config.example.json instead)

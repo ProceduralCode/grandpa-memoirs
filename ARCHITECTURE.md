@@ -1,161 +1,100 @@
 # Architecture
 
-Why the system is shaped the way it is. The code itself is the spec for *what*
-runs; this doc captures the *why* behind the non-obvious choices.
+Why the system is shaped the way it is. The code itself is the spec for *what* runs; this doc captures the *why* behind the non-obvious choices.
 
 ## Plaud ingest: pull from cloud, not device
 
-The Plaud Note device auto-deletes recordings once its companion app uploads
-them. Pulling via USB only ever catches unsynced files. The cloud has
-everything (audio + transcripts + summaries).
+The Plaud Note device auto-deletes recordings once its companion app uploads them. Pulling via USB only ever catches unsynced files. The cloud has everything (audio + transcripts + summaries).
 
-Plaud has no official public API. Several reverse-engineered community tools
-exist (`JamesStuder/Plaud_BulkDownloader`, `leonardsellem/plaud-sync-for-obsidian`,
-`sergivalverde/plaud-toolkit`, `josephhyatt/plaud-exporter`). We didn't take a
-wholesale dependency on any of them — instead we wrote a small client of our
-own (`sync/plaud_client.py`, ~150 lines) referencing those projects for the API
-patterns. When Plaud changes the unofficial API, we know exactly what to fix.
+We use Plaud's official developer API — the one its own CLI and MCP server use (`mcp.plaud.ai`, read operations at `POST /api/v2/read/<operation>`). `sync/plaud_api.py` is our small client for it. Its shapes were taken from Plaud's published CLI source (`@plaud-ai/cli`); there's no reference documentation for them.
 
-A local JSON manifest tracks what's been downloaded so subsequent syncs are
-incremental.
+Rejected, and retired: scraping the web app. Before the official API existed (it went public 2026-05-12), sync copied the web session token out of a Chrome profile and called the web app's private endpoints. In July 2026 Plaud replaced web sessions with 24-hour tokens and started rejecting the old one — answering HTTP 200 with `{"status": -3900}`, which our client read as an empty list, so sync "succeeded" with nothing for months. Copying a token from a running Chrome also fought Chrome's file locks, with the app itself open in that Chrome.
 
-## Plaud auth: Chrome profile extraction, not email/password
+## Plaud auth: OAuth on Plaud's own sign-in page
 
-The target user signed into Plaud via Sign-in-with-Google, and Plaud's UI
-offers no way to add an email+password login method to an SSO account. So we
-work around it:
+The user's Plaud account signs in with Apple (and is linked to Google); Plaud offers no way to add a password. The official API signs in with OAuth 2.1 + PKCE in the browser, on Plaud's own page, so whichever way the account signs in works unchanged.
 
-1. A Chrome profile on the user's machine is signed into the Google account
-   that owns the Plaud account.
-2. `sync/chrome_token.py` copies that profile to a temp directory (so it can
-   run Chrome independently of any running browser instance), launches Chrome
-   with `--remote-debugging-port` and `--remote-allow-origins=*`, opens a fresh
-   `web.plaud.ai` tab via CDP, and reads the JWT out of
-   `localStorage['tokenstr']`.
-3. The token is cached at `.plaud-token`.
-4. `PlaudClient` is constructed with an `on_token_expired` callback that
-   invalidates the cache and re-extracts. The callback runs transparently on
-   401/403 responses (or body-level `-401`/`-403`). No time-based polling — the
-   refresh is purely reactive.
-5. When the Chrome profile's session itself expires, the token-extraction
-   script lands on a Google sign-in page and raises a clear error. The user
-   re-signs-in to web.plaud.ai in that profile, then runs again.
+- **Our own client.** Each install registers itself with Plaud (dynamic client registration, `POST /register`, cached in `.plaud-client.json`) as "Grandpa Memoirs". Plaud's CLI also carries a hardcoded client id for its older flow; borrowing that would mean posing as Plaud's own tool.
+- **Sign-in from the app.** The Check screen's **Sign in to Plaud** sends the tab to Plaud's authorize page; Plaud sends it back to `http://127.0.0.1:8000/api/plaud/callback`, where the server exchanges the code and saves the tokens (`.plaud-tokens.json`), then returns the tab to the Check screen.
+- **Renewal.** Access tokens are short-lived and renewed from the refresh token ~60s before expiry, or once when the API rejects one early. Plaud may rotate refresh tokens and end the whole sign-in if a used one is presented again, so renewal runs under a cross-process file lock and re-reads the tokens after taking it — the server (Check screen, auto-sync) and a sync subprocess can both need one at once.
+- **Signed out vs unreachable.** `PlaudSignedOut` (no tokens, or a renewal refused: 400 `invalid_grant`, 401, 403) means only a fresh sign-in helps, and the UI offers the button. A network failure says nothing about the sign-in and never discards tokens.
 
-JWT decoder lives in `plaud_client.py` as `jwt_expiry_seconds` — one source of
-truth, used by both the client and the cache.
+How long a refresh token survives disuse isn't published (scheduled sync keeps it in use — see Sync below). The Check screen shows when the sign-in was last renewed, so the real lifetime can be learned.
 
 ## Claude Code invocation: per-request subprocess
 
-Each user message → one `claude -p "<prompt>"` subprocess. Conversation history
-is managed by us and replayed in the prompt every turn. Simpler than
-maintaining a persistent process, easier to debug, more reliable across long
-sessions.
+Each user message → one `claude -p` subprocess, the prompt on stdin (it routinely passes 30KB; Windows caps a command line at ~32KB). Conversation history is managed by us and replayed in the prompt every turn. Simpler than maintaining a persistent process, easier to debug, more reliable across long sessions.
 
-The chat endpoint uses `--output-format stream-json --include-partial-messages`
-so the backend can forward `text_delta` events to the browser as Server-Sent
-Events for live streaming. Without this, `claude -p` buffers stdout until
-completion when stdout is a pipe.
+The chat endpoint uses `--output-format stream-json --include-partial-messages` so the backend can forward `text_delta` events to the browser as Server-Sent Events for live streaming. Without this, `claude -p` buffers stdout until completion when stdout is a pipe.
 
-`--permission-mode acceptEdits` is set so the model can write memoir files into
-the stories dir without blocking on a permission prompt that nobody can
-answer in non-interactive mode.
+`--permission-mode acceptEdits` is set so the model can write memoir files into the stories dir without blocking on a permission prompt that nobody can answer in non-interactive mode.
+
+Failures need care: `claude -p` reports nearly all of them (not signed in, usage limit, network, unknown model) as its final `result` event with `is_error`, on stdout, exiting 1 with an empty stderr. `web/claude_cli.py` reads them from there and pairs claude's raw message with a plain-language instruction for the user; the chat shows both, and the Ideas generator uses the same runner. `login-claude.bat` signs Claude in or switches its account.
 
 ## Prompt composition
 
-Human-written instructions live in `prompts/` (system + task) and `skills/`
-(playbooks). Per-machine context (`bio.md`, `recording-summaries.md`) lives in
-the user's `stories_root`. The backend's `web/prompts.py` reads all of these
-on every turn and inlines them into the prompt — no caching, no symlinks. The
-subprocess CWD is the stories dir so Claude can `Read` the actual recordings
-and `Write` memoirs there.
+Human-written instructions live in `prompts/` (system + task) and `skills/` (playbooks). Per-machine context (`bio.md`, `recording-summaries.md`) lives in the user's `stories_root`. The backend's `web/prompts.py` reads all of these on every turn and inlines them into the prompt — no caching, no symlinks. The subprocess CWD is the stories dir so Claude can `Read` the actual recordings and `Write` memoirs there.
 
-Prompt templates are markdown files, not Claude Code slash commands. Easier to
-maintain, easier to test, decoupled from Claude Code internals.
+Prompt templates are markdown files, not Claude Code slash commands. Easier to maintain, easier to test, decoupled from Claude Code internals.
 
 ## Archival data shape: opt-out, not opt-in
 
-Each recording is stored as `recordings/YYYY-MM-DD_HH-MM-SS/{audio.mp3, data.json}`.
+Each recording is stored as `recordings/YYYY-MM-DD_HH-MM-SS/{audio.<ext>, data.json}`, the folder named by recording start time. `sync/archive.py` owns this format: sync writes through it, and the server, the summary index and Claude's prompt read through it.
 
-`data.json` is `{detail, fetched_content}`:
+`data.json` is Plaud's responses verbatim — `listing` (the recording's row from `list_recordings`), `recording` (`get_recording`) and `contents` (every text content object, as the raw pages `read_content` returned) — minus only the download links, which expire within a day.
 
-- **`detail`** = the raw Plaud `/file/detail/<id>` response verbatim, minus
-  two clearly-discardable things: `embeddings` (opaque vectors we can't use
-  without Plaud's model) and the `data_link` URLs inside `content_list` entries
-  (presigned S3 URLs that expire within hours).
-- **`fetched_content`** = dict keyed by `data_id` containing the resolved
-  content of every `content_list` entry with `task_status == 1`. Transcript
-  segments live at `source_transaction:...`, the AI summary at `auto_sum:...`,
-  highlights at `note:...`, etc.
+We deliberately *don't* decompose into `transcript.txt`, `summary.md`, `metadata.json` separate files at ingest time. Future analyses might want fields we didn't think were important now; an opt-out approach (save everything that survives URL expiry) preserves optionality. Derived views (plain-text transcripts, speaker-formatted output) are computed at read time. The same choice makes a wrong guess about a field name cheap: only the reader changes, nothing is re-downloaded.
 
-We deliberately *don't* decompose into `transcript.txt`, `summary.md`,
-`metadata.json` separate files at ingest time. Future analyses might want
-fields we didn't think were important now; an opt-out approach (save everything
-that survives URL expiry) preserves optionality. Derived views (plain-text
-transcripts, speaker-formatted output) are computed at read time.
+Recordings archived from the retired web API are re-fetched through the official one on the first sync that sees them, matched by Plaud file id, else by start time (folder name) — some recordings start a second apart, so a start time rounded differently could otherwise land in a neighbour's folder. Their old record stays beside the new as `data-v1.json`. The reader still understands that old shape (`{detail, fetched_content}`, transcript at `source_transaction:...`, summary at `auto_sum:...`), so a recording Plaud can no longer serve keeps working. If Plaud's recordings matched none of the existing folders either way, sync refuses to run rather than file every recording again under new names.
 
 ## Web app launcher: on-demand, not auto-start
 
 A single shortcut runs `launch.py`, which:
 
-1. Checks if the backend is already listening on port 8000 — if so, skips
-   startup, just opens the browser. Idempotent: double-tap doesn't crash.
-2. Otherwise starts the FastAPI backend as a detached subprocess in a new
-   console.
-3. Waits up to 10 seconds for `/api/health` to respond.
-4. Opens the default browser to `http://localhost:8000/`.
+1. Runs `git pull --ff-only`, so every fix pushed to GitHub reaches the laptop on its next launch; if that brought new code, shuts down the running backend so step 3 starts the new one. Each attempt's outcome goes to `launcher.log`.
+2. Checks if the backend is already listening on port 8000 — if so, skips startup, just opens the browser. Idempotent: double-tap doesn't crash.
+3. Otherwise starts the FastAPI backend as a detached subprocess in a new console.
+4. Waits up to 10 seconds for `/api/health` to respond.
+5. Opens the default browser to `http://127.0.0.1:8000/`.
 
-FastAPI cold-start is ~1–2s, negligible. The backend stays running until
-reboot (we have no idle-timeout shutdown — simpler).
+FastAPI cold-start is ~1–2s, negligible. The backend stays running until reboot (we have no idle-timeout shutdown — simpler).
 
-Rejected: Windows service (overkill, debug-hostile), startup-folder auto-start
-(always-on overhead, more state to manage), uvicorn `--reload` (flaky on
-Windows; orphaned multiprocessing workers held the port and served stale code
-across taskkill attempts during development). The server is restarted via
-`POST /api/shutdown` (graceful, sets `uvicorn.Server.should_exit = True`)
-instead of `taskkill /F`.
+Rejected: Windows service (overkill, debug-hostile), startup-folder auto-start (always-on overhead, more state to manage), uvicorn `--reload` (flaky on Windows; orphaned multiprocessing workers held the port and served stale code across taskkill attempts during development). The server is restarted via `POST /api/shutdown` (graceful, sets `uvicorn.Server.should_exit = True`) instead of `taskkill /F`.
 
 ## Voice input: Web Speech API in-browser
 
-Voice is the headline accessibility feature (shaky-hand users want to minimize
-keyboard). We use the browser's built-in Web Speech API rather than a local
-Whisper install — zero setup, instant feature, decent quality. Permissions
-persist across sessions because we serve from `http://localhost:8000` rather
-than `file://`.
+Voice is the headline accessibility feature (shaky-hand users want to minimize keyboard). We use the browser's built-in Web Speech API rather than a local Whisper install — zero setup, instant feature, decent quality. Permissions persist across sessions because we serve from `http://127.0.0.1:8000` rather than `file://` (and always that host: `localhost` would be a different origin with its own permission).
 
-Falls back to text input if the browser doesn't support it (mic button is
-hidden by feature-detection). Chrome and Edge both support it on Windows.
+Falls back to text input if the browser doesn't support it (mic button is hidden by feature-detection). Chrome and Edge both support it on Windows.
 
-## Sync ground truth and retry behavior
+## Sync: what gets fetched, and when
 
-The Plaud list endpoint's `is_trans` flag is *not* trustworthy in isolation —
-some recordings get flagged transcribed but the detail response still has no
-fetchable transcript content. The manifest tracks `is_trans_captured` based on
-the actual presence of segments in `fetched_content["source_transaction:..."]`,
-not the flag.
+Each listing row is expected to carry a version stamp that changes whenever Plaud updates the recording — a transcript finishing, a summary regenerated (`version_ms`, per Plaud's CLI; `archive.listing_version` tries the likely names). Sync compares it with the stamp stored in that recording's `data.json` and fetches only on a change or missing audio; everything else costs no request. If no stamp turns up, a recording keeps being fetched until its transcript and every content object have arrived. The archive is its own record of what's been fetched, so there's no separate manifest to drift from it.
 
-To avoid hammering the detail endpoint forever for recordings stuck in that
-limbo state, the manifest also stores `last_detail_attempt_at`. We back off
-re-fetching for 24h after a no-transcript detail call.
+Plaud's rate limit is undocumented (its CLI implies a per-minute window). On HTTP 429 the client waits `Retry-After` (or 60s) and carries on, and the sync status says it's waiting.
 
-A lock file (`sync.lock`) prevents concurrent sync runs from a scheduler firing
-overlapping instances. Stale after 30 minutes.
+Sync runs at server start and every four hours while the server is up, besides the Sync button: it keeps recordings current without anyone remembering, and keeps the Plaud refresh token in use.
+
+Only one sync runs at a time: the server checks its job status (and whether that job's process is alive) before starting one. `sync.lock` adds the same guard for `sync.py` run by hand; the server clears a lock its dead job left, and a hand run treats one older than 30 minutes as stale.
+
+If Plaud lists no recordings while some are archived — most likely someone signed in with a different Plaud account — sync fails with that explanation rather than finishing "successfully" with nothing new.
+
+## Diagnosing from a distance
+
+The developer isn't on site, and the user can't read a traceback. So every failure surfaces twice: a plain-language line saying what to do, and the raw detail beside it for the developer.
+
+- **Background jobs** (sync, ideas — `web/jobs.py`) each own a status file the UI polls. The server writes "running" before spawning the job, so the UI never shows the previous result while Python starts; the job writes its pid with every update, so the server can tell a dead job from a running one and report it rather than showing "syncing…" forever.
+- **The Check screen** (`web/check.py`, opened by tapping the sync status) tests each dependency — internet, Claude's sign-in and a real test message, the Plaud sign-in against the live API (with the newest recording Plaud has and how many aren't downloaded yet), the last sync and ideas runs, the code version — and shows the ends of the logs. It's built to be photographed and texted.
+- **Logs**: `server.log`, `sync.log` and `ideas.log` in the stories root; `launcher.log` beside the launcher (it must work even if `config.json` is broken). The launcher logs every auto-update attempt: a laptop that has silently stopped pulling never receives a fix, so that failure has to be visible.
 
 ## Risks we know about
 
-- **Plaud unofficial API drift.** Could change without notice. Mitigation: the
-  client is small and contained — we'd patch one file.
-- **Token revocation outside our control.** Logging out elsewhere kills our
-  cached token. Reactive refresh handles it gracefully via the callback.
-- **Web Speech API outages.** Sends audio to Google's servers; could fail. Text
-  fallback always visible.
-- **Backend crash mid-session.** Frontend shows a clear "offline" indicator;
-  user re-taps the desktop shortcut to relaunch.
-- **Disk fill.** Every MP3 is ~4MB per 15min recording. Not addressed in v1 —
-  noted for the user to monitor.
+- **Plaud API drift.** The official API is young and its response shapes are undocumented. Mitigation: raw archival (a reader fix, not a re-download) and a small, contained client.
+- **Sign-in lapsing.** A refresh token can be revoked or expire from disuse. Sync then reports it and the Check screen offers Sign in to Plaud — which needs someone who knows the Apple/Google login, on the laptop.
+- **Web Speech API outages.** Sends audio to Google's servers; could fail. Text fallback always visible.
+- **Backend crash mid-session.** Frontend shows a clear "offline" indicator; user re-taps the desktop shortcut to relaunch.
+- **Disk fill.** Every MP3 is ~4MB per 15min recording. Not addressed in v1 — noted for the user to monitor.
 
 ## Conventions
 
-Tabs for indentation. Braces on the same line. Minimize comments — explain
-*why* not *what*. All paths flow from `config.json`, never hardcoded. The
-Plaud client and Chrome token extractor are isolated in single files for easy
-fixes when their unofficial APIs change.
+Tabs for indentation. Braces on the same line. Minimize comments — explain *why* not *what*. All paths flow from `config.json`, never hardcoded. The Plaud client, its sign-in and the archive format are each isolated in one file, so a change on Plaud's side means patching one place.

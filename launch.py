@@ -20,6 +20,10 @@ PORT = 8000
 URL = f'http://{HOST}:{PORT}/'
 HEALTH_URL = f'{URL}api/health'
 START_WAIT_SECONDS = 10
+# Beside the launcher rather than in the stories folder: the launcher must
+# work even when config.json is missing or broken
+LAUNCHER_LOG = PROJECT_ROOT / 'launcher.log'
+LAUNCHER_LOG_MAX_BYTES = 200_000
 
 def is_port_listening(host, port):
 	with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -87,25 +91,51 @@ def head_commit():
 		return None
 	return (r.stdout or '').strip() or None
 
+def log_launcher(message):
+	"""Append to launcher.log, which the app's Check screen reads. A launcher
+	that can't write its log must still launch."""
+	try:
+		if LAUNCHER_LOG.exists() and LAUNCHER_LOG.stat().st_size > LAUNCHER_LOG_MAX_BYTES:
+			LAUNCHER_LOG.replace(LAUNCHER_LOG.with_name(LAUNCHER_LOG.name + '.1'))
+		with open(LAUNCHER_LOG, 'a', encoding='utf-8') as f:
+			f.write(f'{time.strftime("%Y-%m-%d %H:%M:%S")} {message}\n')
+	except OSError:
+		pass
+
 def try_auto_update():
 	"""Best-effort `git pull --ff-only`. Returns True if the working tree
 	actually moved to a new commit. Failures (no network, no git, local
-	modifications, not a git checkout) are silent — we just launch with
-	whatever code is currently on disk."""
+	modifications, not a git checkout) don't stop the launch — we just launch
+	with whatever code is currently on disk — but they're logged, since a
+	laptop that silently stopped updating never receives a fix."""
 	if not (PROJECT_ROOT / '.git').exists():
+		log_launcher('update: failed — not a git checkout')
 		return False
 	before = head_commit()
 	if not before:
+		log_launcher('update: failed — git not found or not working')
 		return False
 	try:
-		subprocess.run(
+		r = subprocess.run(
 			['git', '-C', str(PROJECT_ROOT), 'pull', '--ff-only'],
 			capture_output=True, text=True, timeout=10,
 		)
-	except (subprocess.TimeoutExpired, OSError, FileNotFoundError):
+	except subprocess.TimeoutExpired:
+		log_launcher('update: failed — git pull timed out')
+		return False
+	except (OSError, FileNotFoundError) as e:
+		log_launcher(f'update: failed — {e}')
 		return False
 	after = head_commit()
-	return bool(after and after != before)
+	if r.returncode != 0:
+		reason = (r.stderr or r.stdout or '').strip().replace('\n', ' | ')[:300]
+		log_launcher(f'update: failed — {reason}')
+		return False
+	if after and after != before:
+		log_launcher(f'update: updated {before[:7]} -> {after[:7]}')
+		return True
+	log_launcher(f'update: up to date at {before[:7]}')
+	return False
 
 def shutdown_backend_if_running():
 	"""Politely tell the running backend to exit (POST /api/shutdown), with a
@@ -187,12 +217,14 @@ def main():
 		return
 
 	if not reclaim_port_if_orphan(PORT):
+		log_launcher(f'port {PORT} held by an unrelated process; not started')
 		print("Cannot start: port held by an unrelated process. Aborting.")
 		return
 
 	print(f"Starting backend on port {PORT}...")
 	start_backend()
 	if not wait_for_health(START_WAIT_SECONDS):
+		log_launcher(f"backend didn't answer within {START_WAIT_SECONDS}s")
 		print(f"Backend didn't come up within {START_WAIT_SECONDS}s. Opening browser anyway; check the server console for errors.")
 	webbrowser.open(URL)
 

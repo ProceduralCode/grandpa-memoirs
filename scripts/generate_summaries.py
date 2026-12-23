@@ -1,11 +1,10 @@
 """Generate <stories_root>/recording-summaries.md — one-line-per-recording index
-that's always in Claude's context. Uses Plaud's auto-generated file_name (often
-a pretty title) plus a snippet of the summary markdown when available.
+that's always in Claude's context. Uses Plaud's auto-generated recording name
+(often a pretty title) plus a snippet of the summary markdown when available.
 
 Called automatically at the end of sync.py, but can also be run standalone:
-    python Grandpa/scripts/generate_summaries.py
+    python scripts/generate_summaries.py
 """
-import json
 import re
 import sys
 from datetime import datetime
@@ -13,15 +12,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from sync import archive
 from sync.sync import load_config
 
 SUMMARY_SNIPPET_MAX = 180  # chars per line after the title
-
-def _find_summary_markdown(blob):
-	for k, v in (blob.get('fetched_content') or {}).items():
-		if k.startswith('auto_sum:') and isinstance(v, str):
-			return v
-	return ''
 
 def _clean_summary_snippet(markdown):
 	"""Pull a readable first-sentence-or-two out of Plaud's summary markdown.
@@ -59,19 +53,13 @@ def generate(stories_root):
 	for d in sorted(recordings_dir.iterdir()):
 		if not d.is_dir():
 			continue
-		data_path = d / 'data.json'
-		if not data_path.exists():
+		rec = archive.load(d)
+		if rec is None:
 			continue
-		try:
-			with open(data_path, encoding='utf-8') as f:
-				blob = json.load(f)
-		except (OSError, json.JSONDecodeError):
-			continue
-		detail = blob.get('detail') or {}
-		start_ms = detail.get('start_time') or 0
+		start_ms = rec.start_ms
 		date_str = datetime.fromtimestamp(start_ms / 1000).strftime('%Y-%m-%d') if start_ms else d.name[:10]
-		title = (detail.get('file_name') or d.name).strip()
-		snippet = _clean_summary_snippet(_find_summary_markdown(blob))
+		title = str(rec.title).strip()
+		snippet = _clean_summary_snippet(rec.summary_markdown)
 		rec_id = d.name
 		if snippet:
 			entries.append(f'- `{rec_id}` · {date_str} · **{title}** — {snippet}')
